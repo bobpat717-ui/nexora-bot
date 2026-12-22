@@ -30,7 +30,6 @@ const client = new Client({
 
 const PURPLE = 0x8B5CF6;
 const OWNER_NAME = "owner";
-const CUSTOMER_NAME = "customer";
 
 const spamTracker = new Map();
 
@@ -102,12 +101,6 @@ function getOwnerRole(guild) {
 function isOwner(member) {
   return member.roles.cache.some(role =>
     role.name.toLowerCase().includes(OWNER_NAME)
-  );
-}
-
-function isCustomer(member) {
-  return member.roles.cache.some(role =>
-    role.name.toLowerCase().includes(CUSTOMER_NAME)
   );
 }
 
@@ -704,13 +697,6 @@ client.on("interactionCreate", async interaction => {
       }
 
       if (interaction.commandName === "vouch") {
-        if (!isCustomer(interaction.member)) {
-          return interaction.reply({
-            content: "❌ Only verified customers can leave vouches.",
-            ephemeral: true
-          });
-        }
-
         const rating = interaction.options.getInteger("rating");
         const review = interaction.options.getString("review", true);
 
