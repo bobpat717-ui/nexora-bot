@@ -13,40 +13,26 @@ const {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
-  StringSelectMenuBuilder
+  StringSelectMenuBuilder,
+  AttachmentBuilder,
+  AuditLogEvent
 } = require("discord.js");
 
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds]
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildModeration
+  ]
 });
 
 const PURPLE = 0x8B5CF6;
-const OWNER_ROLE_NAME = "Owner";
+const OWNER_NAME = "owner";
+const CUSTOMER_NAME = "customer";
 
-const commands = [
-  new SlashCommandBuilder()
-    .setName("ping")
-    .setDescription("Check if NEXORA BOT is online"),
-
-  new SlashCommandBuilder()
-    .setName("server")
-    .setDescription("Show NEXORA server information"),
-
-  new SlashCommandBuilder()
-    .setName("say")
-    .setDescription("Send a message as the bot")
-    .addStringOption(option =>
-      option.setName("message")
-        .setDescription("Message to send")
-        .setRequired(true)
-    )
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
-
-  new SlashCommandBuilder()
-    .setName("ticket-setup")
-    .setDescription("Create the NEXORA ticket panel")
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
-].map(command => command.toJSON());
+const spamTracker = new Map();
 
 const ticketTypes = {
   support: {
@@ -66,16 +52,169 @@ const ticketTypes = {
   }
 };
 
+const commands = [
+  new SlashCommandBuilder()
+    .setName("ping")
+    .setDescription("Check NEXORA BOT status"),
+
+  new SlashCommandBuilder()
+    .setName("server")
+    .setDescription("Show NEXORA server information"),
+
+  new SlashCommandBuilder()
+    .setName("say")
+    .setDescription("Send a message as NEXORA BOT")
+    .addStringOption(option =>
+      option.setName("message")
+        .setDescription("Message to send")
+        .setRequired(true)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
+
+  new SlashCommandBuilder()
+    .setName("ticket-setup")
+    .setDescription("Create the NEXORA ticket panel"),
+
+  new SlashCommandBuilder()
+    .setName("vouch")
+    .setDescription("Leave a review for NEXORA")
+    .addIntegerOption(option =>
+      option.setName("rating")
+        .setDescription("Your rating from 1 to 5 stars")
+        .setRequired(true)
+        .setMinValue(1)
+        .setMaxValue(5)
+    )
+    .addStringOption(option =>
+      option.setName("review")
+        .setDescription("Describe your purchase experience")
+        .setRequired(true)
+        .setMaxLength(1000)
+    )
+].map(command => command.toJSON());
+
 function getOwnerRole(guild) {
   return guild.roles.cache.find(role =>
-    role.name.toLowerCase() === OWNER_ROLE_NAME.toLowerCase()
+    role.name.toLowerCase().includes(OWNER_NAME)
   );
 }
 
 function isOwner(member) {
   return member.roles.cache.some(role =>
-    role.name.toLowerCase() === OWNER_ROLE_NAME.toLowerCase()
+    role.name.toLowerCase().includes(OWNER_NAME)
   );
+}
+
+function isCustomer(member) {
+  return member.roles.cache.some(role =>
+    role.name.toLowerCase().includes(CUSTOMER_NAME)
+  );
+}
+
+function makeEmbed(title, description) {
+  return new EmbedBuilder()
+    .setColor(PURPLE)
+    .setTitle(title)
+    .setDescription(description)
+    .setTimestamp();
+}
+
+async function ensurePrivateChannel(guild, name) {
+  const ownerRole = getOwnerRole(guild);
+
+  if (!ownerRole) {
+    console.error(`Cannot create ${name}: Owner role not found.`);
+    return null;
+  }
+
+  let channel = guild.channels.cache.find(ch =>
+    ch.type === ChannelType.GuildText &&
+    ch.name.toLowerCase() === name.toLowerCase()
+  );
+
+  const permissions = [
+    {
+      id: guild.roles.everyone.id,
+      deny: [PermissionFlagsBits.ViewChannel]
+    },
+    {
+      id: ownerRole.id,
+      allow: [
+        PermissionFlagsBits.ViewChannel,
+        PermissionFlagsBits.SendMessages,
+        PermissionFlagsBits.ReadMessageHistory,
+        PermissionFlagsBits.AttachFiles
+      ]
+    },
+    {
+      id: client.user.id,
+      allow: [
+        PermissionFlagsBits.ViewChannel,
+        PermissionFlagsBits.SendMessages,
+        PermissionFlagsBits.ReadMessageHistory,
+        PermissionFlagsBits.AttachFiles,
+        PermissionFlagsBits.ManageChannels
+      ]
+    }
+  ];
+
+  if (!channel) {
+    channel = await guild.channels.create({
+      name,
+      type: ChannelType.GuildText,
+      permissionOverwrites: permissions
+    });
+  } else {
+    await channel.permissionOverwrites.set(permissions);
+  }
+
+  return channel;
+}
+
+async function ensurePublicVouches(guild) {
+  let channel = guild.channels.cache.find(ch =>
+    ch.type === ChannelType.GuildText &&
+    ch.name.toLowerCase().includes("vouches")
+  );
+
+  if (!channel) {
+    channel = await guild.channels.create({
+      name: "vouches",
+      type: ChannelType.GuildText
+    });
+  }
+
+  return channel;
+}
+
+async function sendLog(guild, title, description) {
+  try {
+    const channel = await ensurePrivateChannel(guild, "server-logs");
+    if (!channel) return;
+
+    await channel.send({
+      embeds: [makeEmbed(title, description)],
+      allowedMentions: { parse: [] }
+    });
+  } catch (error) {
+    console.error("Log error:", error);
+  }
+}
+
+async function getOrCreateCategory(guild, name) {
+  let category = guild.channels.cache.find(ch =>
+    ch.type === ChannelType.GuildCategory &&
+    ch.name.toLowerCase() === name.toLowerCase()
+  );
+
+  if (!category) {
+    category = await guild.channels.create({
+      name,
+      type: ChannelType.GuildCategory
+    });
+  }
+
+  return category;
 }
 
 function ticketButtons() {
@@ -109,17 +248,16 @@ function ticketButtons() {
 }
 
 function ticketPanel() {
-  const embed = new EmbedBuilder()
-    .setColor(PURPLE)
-    .setTitle("💜 NEXORA SUPPORT")
-    .setDescription(
-      "Need help? Choose the ticket type that best describes your issue.\n\n" +
-      "🎧 **Support** — General questions and assistance.\n\n" +
-      "🔄 **Replacement** — Request a replacement for your order.\n\n" +
-      "📦 **Order Not Received** — Get help with a missing order.\n\n" +
-      "Our team will assist you as soon as possible."
-    )
-    .setFooter({ text: "NEXORA • Customer Support" });
+  const embed = makeEmbed(
+    "💜 NEXORA SUPPORT",
+    "Choose the type of ticket you need.\n\n" +
+    "🎧 **Support** — General questions and assistance.\n\n" +
+    "🔄 **Replacement** — Request a replacement for your order.\n\n" +
+    "📦 **Order Not Received** — Get help with missing orders.\n\n" +
+    "Our team will assist you as soon as possible."
+  );
+
+  embed.setFooter({ text: "NEXORA • Customer Support" });
 
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
@@ -144,36 +282,20 @@ function ticketPanel() {
   return { embeds: [embed], components: [row] };
 }
 
-async function getOrCreateCategory(guild, name) {
-  let category = guild.channels.cache.find(channel =>
-    channel.type === ChannelType.GuildCategory &&
-    channel.name.toLowerCase() === name.toLowerCase()
-  );
-
-  if (!category) {
-    category = await guild.channels.create({
-      name,
-      type: ChannelType.GuildCategory
-    });
-  }
-
-  return category;
-}
-
 async function createTicket(interaction, type) {
   const guild = interaction.guild;
   const ownerRole = getOwnerRole(guild);
 
   if (!ownerRole) {
     return interaction.reply({
-      content: "❌ I couldn't find the Owner role. Check that its name is Owner.",
+      content: "❌ Owner role not found. Check your Owner role name.",
       ephemeral: true
     });
   }
 
-  const existing = guild.channels.cache.find(channel =>
-    channel.type === ChannelType.GuildText &&
-    channel.topic?.startsWith(`nexora-ticket:${interaction.user.id}:`)
+  const existing = guild.channels.cache.find(ch =>
+    ch.type === ChannelType.GuildText &&
+    ch.topic?.startsWith(`nexora-ticket:${interaction.user.id}:`)
   );
 
   if (existing) {
@@ -188,11 +310,13 @@ async function createTicket(interaction, type) {
     ticketTypes[type].category
   );
 
+  const safeName = interaction.user.username
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, "-")
+    .slice(0, 70);
+
   const channel = await guild.channels.create({
-    name: `ticket-${interaction.user.username}`
-      .toLowerCase()
-      .replace(/[^a-z0-9-]/g, "-")
-      .slice(0, 90),
+    name: `ticket-${safeName}`,
     type: ChannelType.GuildText,
     parent: category.id,
     topic: `nexora-ticket:${interaction.user.id}:${type}`,
@@ -232,16 +356,13 @@ async function createTicket(interaction, type) {
     ]
   });
 
-  const embed = new EmbedBuilder()
-    .setColor(PURPLE)
-    .setTitle(`💜 ${ticketTypes[type].label} Ticket`)
-    .setDescription(
-      `Welcome ${interaction.user}!\n\n` +
-      `**Ticket type:** ${ticketTypes[type].label}\n` +
-      `**Description:** ${ticketTypes[type].description}\n\n` +
-      "Please explain your issue below. The NEXORA team will help you."
-    )
-    .setFooter({ text: "NEXORA • Customer Support" });
+  const embed = makeEmbed(
+    `💜 ${ticketTypes[type].label} Ticket`,
+    `Welcome ${interaction.user}!\n\n` +
+    `**Ticket type:** ${ticketTypes[type].label}\n` +
+    `**Description:** ${ticketTypes[type].description}\n\n` +
+    "Please explain your issue below."
+  );
 
   await channel.send({
     content: `${interaction.user} <@&${ownerRole.id}>`,
@@ -255,9 +376,135 @@ async function createTicket(interaction, type) {
   });
 }
 
+async function createTranscript(channel) {
+  const messages = [];
+  let before;
+
+  while (true) {
+    const batch = await channel.messages.fetch({
+      limit: 100,
+      ...(before ? { before } : {})
+    });
+
+    if (batch.size === 0) break;
+
+    messages.push(...batch.values());
+
+    const oldest = batch.last();
+    if (!oldest || batch.size < 100) break;
+
+    before = oldest.id;
+  }
+
+  messages.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+
+  const lines = [
+    "NEXORA TICKET TRANSCRIPT",
+    `Channel: #${channel.name}`,
+    `Ticket topic: ${channel.topic || "Not available"}`,
+    `Created: ${channel.createdAt.toISOString()}`,
+    `Exported: ${new Date().toISOString()}`,
+    "----------------------------------------",
+    ""
+  ];
+
+  for (const message of messages) {
+    const time = message.createdAt.toISOString();
+    const author = `${message.author.tag} (${message.author.id})`;
+    const content = message.content || "[No text content]";
+
+    lines.push(`[${time}] ${author}`);
+    lines.push(content);
+
+    if (message.attachments.size) {
+      for (const attachment of message.attachments.values()) {
+        lines.push(`Attachment: ${attachment.url}`);
+      }
+    }
+
+    if (message.embeds.length) {
+      lines.push(`[${message.embeds.length} embed(s)]`);
+    }
+
+    lines.push("");
+  }
+
+  return Buffer.from(lines.join("\n"), "utf8");
+}
+
+async function finishTicket(interaction) {
+  const channel = interaction.channel;
+  const parts = channel.topic.split(":");
+  const customerId = parts[1];
+
+  await interaction.reply({
+    content: "📄 Saving the ticket transcript..."
+  });
+
+  try {
+    const transcript = await createTranscript(channel);
+    const filename = `${channel.name}-transcript.txt`;
+
+    const transcriptChannel = await ensurePrivateChannel(
+      interaction.guild,
+      "ticket-transcripts"
+    );
+
+    if (!transcriptChannel) {
+      return interaction.followUp({
+        content: "❌ I couldn't access the private transcript channel. The ticket has been kept open.",
+        ephemeral: true
+      });
+    }
+
+    await transcriptChannel.send({
+      content: `📄 **Ticket transcript saved**\nCustomer: <@${customerId}>\nTicket: #${channel.name}`,
+      files: [
+        new AttachmentBuilder(transcript, { name: filename })
+      ],
+      allowedMentions: { parse: [] }
+    });
+
+    let dmSent = false;
+
+    try {
+      const customer = await client.users.fetch(customerId);
+
+      await customer.send({
+        content: "💜 Your NEXORA support ticket has been closed. Here is a copy of your conversation.",
+        files: [
+          new AttachmentBuilder(transcript, { name: filename })
+        ]
+      });
+
+      dmSent = true;
+    } catch (error) {
+      console.log("Customer DM could not be delivered:", error.message);
+    }
+
+    await interaction.followUp({
+      content: dmSent
+        ? "✅ Transcript saved privately and sent to the customer's DMs. Ticket closes in 5 seconds."
+        : "✅ Transcript saved privately. The customer's DMs may be closed, so delivery failed. Ticket closes in 5 seconds.",
+      ephemeral: true
+    });
+
+    setTimeout(() => {
+      channel.delete("NEXORA ticket finished").catch(console.error);
+    }, 5000);
+
+  } catch (error) {
+    console.error("Transcript error:", error);
+
+    await interaction.followUp({
+      content: "❌ Transcript creation failed. The ticket has been kept open. Check the bot console.",
+      ephemeral: true
+    });
+  }
+}
+
 async function handleTicketButton(interaction) {
   const channel = interaction.channel;
-  const guild = interaction.guild;
 
   if (
     !channel ||
@@ -265,31 +512,31 @@ async function handleTicketButton(interaction) {
     !channel.topic?.startsWith("nexora-ticket:")
   ) {
     return interaction.reply({
-      content: "❌ This isn't a NEXORA ticket channel.",
+      content: "❌ This isn't a NEXORA ticket.",
       ephemeral: true
     });
   }
 
   if (!isOwner(interaction.member)) {
     return interaction.reply({
-      content: "❌ Only the Owner role can use ticket staff controls.",
+      content: "❌ Only the Owner role can use staff controls.",
       ephemeral: true
     });
   }
 
   if (interaction.customId === "ticket_hold") {
-    const held = channel.topic.endsWith(":hold");
+    const parts = channel.topic.split(":");
+    const held = parts.includes("hold");
 
-    await channel.setTopic(
-      held
-        ? channel.topic.slice(0, -5)
-        : `${channel.topic}:hold`
-    );
+    const updated = parts.filter(part => part !== "hold");
+    if (!held) updated.push("hold");
+
+    await channel.setTopic(updated.join(":"));
 
     return interaction.reply({
       content: held
-        ? "▶️ This ticket is no longer on hold."
-        : "⏸️ This ticket has been placed on hold.",
+        ? "▶️ Ticket removed from hold."
+        : "⏸️ Ticket placed on hold.",
       ephemeral: true
     });
   }
@@ -297,11 +544,11 @@ async function handleTicketButton(interaction) {
   if (interaction.customId === "ticket_claim") {
     const parts = channel.topic.split(":");
     const customerId = parts[1];
-    const ownerRole = getOwnerRole(guild);
+    const ownerRole = getOwnerRole(interaction.guild);
 
     await channel.permissionOverwrites.set([
       {
-        id: guild.roles.everyone.id,
+        id: interaction.guild.roles.everyone.id,
         deny: [PermissionFlagsBits.ViewChannel]
       },
       {
@@ -333,19 +580,22 @@ async function handleTicketButton(interaction) {
     ]);
 
     return interaction.reply({
-      content: "👑 Ticket claimed. Visibility is restricted to the customer, Owner role, and bot.",
+      content: "👑 Ticket claimed. Only the customer, Owner role, and bot can see it.",
       ephemeral: false
     });
   }
 
   if (interaction.customId === "ticket_move") {
-    const categories = guild.channels.cache
-      .filter(channel => channel.type === ChannelType.GuildCategory)
-      .filter(channel =>
-        ["SUPPORT", "REPLACEMENT", "ORDER NOT RECEIVED"].includes(
-          channel.name.toUpperCase()
-        )
-      );
+    const names = [
+      "SUPPORT",
+      "REPLACEMENT",
+      "ORDER NOT RECEIVED"
+    ];
+
+    const categories = interaction.guild.channels.cache.filter(ch =>
+      ch.type === ChannelType.GuildCategory &&
+      names.includes(ch.name.toUpperCase())
+    );
 
     const menu = new StringSelectMenuBuilder()
       .setCustomId("ticket_move_select")
@@ -353,29 +603,41 @@ async function handleTicketButton(interaction) {
       .addOptions(
         ...categories.map(category => ({
           label: category.name,
-          value: category.id,
-          description: `Move ticket to ${category.name}`
+          value: category.id
         }))
       );
 
     return interaction.reply({
       content: "📂 Choose where to move this ticket:",
-      components: [new ActionRowBuilder().addComponents(menu)],
+      components: [
+        new ActionRowBuilder().addComponents(menu)
+      ],
       ephemeral: true
     });
   }
 
   if (interaction.customId === "ticket_finish") {
-    await interaction.reply({
-      content: "🔒 This ticket will be deleted in 5 seconds.",
-      ephemeral: false
-    });
-
-    setTimeout(() => {
-      channel.delete("NEXORA ticket finished").catch(console.error);
-    }, 5000);
+    return finishTicket(interaction);
   }
 }
+
+// SERVER RESOURCE SETUP
+
+async function setupGuild(guild) {
+  try {
+    await guild.channels.fetch();
+
+    await ensurePrivateChannel(guild, "ticket-transcripts");
+    await ensurePrivateChannel(guild, "server-logs");
+    await ensurePublicVouches(guild);
+
+    console.log(`NEXORA resources checked in ${guild.name}`);
+  } catch (error) {
+    console.error(`Resource setup error in ${guild.name}:`, error);
+  }
+}
+
+// READY
 
 client.once("ready", async () => {
   console.log(`NEXORA BOT online as ${client.user.tag}`);
@@ -389,11 +651,17 @@ client.once("ready", async () => {
       { body: commands }
     );
 
-    console.log("NEXORA slash commands registered.");
+    console.log("NEXORA commands registered.");
   } catch (error) {
     console.error("Command registration failed:", error);
   }
+
+  for (const guild of client.guilds.cache.values()) {
+    await setupGuild(guild);
+  }
 });
+
+// SLASH COMMANDS AND BUTTONS
 
 client.on("interactionCreate", async interaction => {
   try {
@@ -410,10 +678,12 @@ client.on("interactionCreate", async interaction => {
 
       if (interaction.commandName === "say") {
         const message = interaction.options.getString("message", true);
+
         await interaction.reply({
           content: "Message sent.",
           ephemeral: true
         });
+
         return interaction.channel.send(message);
       }
 
@@ -425,12 +695,47 @@ client.on("interactionCreate", async interaction => {
           )
         ) {
           return interaction.reply({
-            content: "❌ You need Manage Channels permission.",
+            content: "❌ You need the Owner role or Manage Channels permission.",
             ephemeral: true
           });
         }
 
         return interaction.channel.send(ticketPanel());
+      }
+
+      if (interaction.commandName === "vouch") {
+        if (!isCustomer(interaction.member)) {
+          return interaction.reply({
+            content: "❌ Only verified customers can leave vouches.",
+            ephemeral: true
+          });
+        }
+
+        const rating = interaction.options.getInteger("rating");
+        const review = interaction.options.getString("review", true);
+
+        const channel = await ensurePublicVouches(interaction.guild);
+
+        const stars = "⭐".repeat(rating);
+
+        const embed = makeEmbed(
+          "💜 NEXORA CUSTOMER VOUCH",
+          `**Customer:** ${interaction.user}\n` +
+          `**Rating:** ${stars} (${rating}/5)\n\n` +
+          `**Review:**\n${review}`
+        );
+
+        embed.setThumbnail(interaction.user.displayAvatarURL());
+
+        await channel.send({
+          embeds: [embed],
+          allowedMentions: { parse: [] }
+        });
+
+        return interaction.reply({
+          content: "💜 Thank you! Your vouch has been posted.",
+          ephemeral: true
+        });
       }
     }
 
@@ -476,7 +781,7 @@ client.on("interactionCreate", async interaction => {
 
       if (!category || category.type !== ChannelType.GuildCategory) {
         return interaction.reply({
-          content: "❌ That category could not be found.",
+          content: "❌ Category not found.",
           ephemeral: true
         });
       }
@@ -489,7 +794,7 @@ client.on("interactionCreate", async interaction => {
       });
     }
   } catch (error) {
-    console.error(error);
+    console.error("Interaction error:", error);
 
     if (
       interaction.isRepliable() &&
@@ -497,11 +802,149 @@ client.on("interactionCreate", async interaction => {
       !interaction.deferred
     ) {
       await interaction.reply({
-        content: "❌ Something went wrong. Check the bot console.",
+        content: "❌ Something went wrong. Check the Wispbyte console.",
         ephemeral: true
       }).catch(() => {});
     }
   }
 });
+
+// ANTI-SPAM
+
+client.on("messageCreate", async message => {
+  if (!message.guild || message.author.bot || !message.member) return;
+  if (isOwner(message.member)) return;
+
+  const content = message.content || "";
+
+  const mentionCount =
+    (content.match(/<@!?(\d+)>/g) || []).length;
+
+  const massMention =
+    message.mentions.everyone || mentionCount >= 5;
+
+  const suspiciousLink =
+    /(discord\.gg\/|discord\.com\/invite\/|bit\.ly\/|tinyurl\.com\/|cutt\.ly\/)/i.test(content);
+
+  if (massMention || suspiciousLink) {
+    await message.delete().catch(() => {});
+
+    await sendLog(
+      message.guild,
+      "🛡️ Anti-Spam Alert",
+      `Message removed from **${message.author.tag}** in <#${message.channel.id}>.\nReason: ${massMention ? "Mass mentions" : "Suspicious invite or shortened link"}.`
+    );
+
+    return;
+  }
+
+  const key = `${message.guild.id}:${message.author.id}`;
+  const now = Date.now();
+
+  let record = spamTracker.get(key) || {
+    times: [],
+    lastMessage: ""
+  };
+
+  record.times = record.times.filter(time => now - time < 6000);
+  record.times.push(now);
+
+  const repeated = content.length > 0 &&
+    content === record.lastMessage;
+
+  record.lastMessage = content;
+  spamTracker.set(key, record);
+
+  if (record.times.length >= 5 || repeated) {
+    await message.delete().catch(() => {});
+
+    if (message.member.moderatable) {
+      await message.member.timeout(
+        60_000,
+        "NEXORA anti-spam protection"
+      ).catch(() => {});
+    }
+
+    await sendLog(
+      message.guild,
+      "🚨 Spam Detected",
+      `**User:** ${message.author.tag}\n` +
+      `**Channel:** <#${message.channel.id}>\n` +
+      "Repeated messages or excessive message frequency detected."
+    );
+
+    spamTracker.delete(key);
+  }
+});
+
+// MESSAGE DELETION LOGS
+
+client.on("messageDelete", async message => {
+  if (!message.guild) return;
+
+  try {
+    if (message.partial) {
+      message = await message.fetch();
+    }
+
+    if (message.author?.bot) return;
+
+    const content = message.content || "[Message content unavailable]";
+    const author = message.author
+      ? `${message.author.tag} (${message.author.id})`
+      : "Unknown user";
+
+    await sendLog(
+      message.guild,
+      "🗑️ Message Deleted",
+      `**Author:** ${author}\n` +
+      `**Channel:** <#${message.channel.id}>\n` +
+      `**Content:**\n${content.slice(0, 2500)}`
+    );
+  } catch (error) {
+    console.error("Message deletion log error:", error);
+  }
+});
+
+// MEMBER JOIN AND LEAVE LOGS
+
+client.on("guildMemberAdd", async member => {
+  await sendLog(
+    member.guild,
+    "📥 Member Joined",
+    `**User:** ${member.user.tag}\n**ID:** ${member.id}`
+  );
+});
+
+client.on("guildMemberRemove", async member => {
+  await sendLog(
+    member.guild,
+    "📤 Member Left",
+    `**User:** ${member.user.tag}\n**ID:** ${member.id}`
+  );
+});
+
+// MODERATION AUDIT LOGS
+
+client.on("guildAuditLogEntryCreate", async (entry, guild) => {
+  const actionName =
+    AuditLogEvent[entry.action] || `Action ${entry.action}`;
+
+  await sendLog(
+    guild,
+    "⚖️ Moderation / Server Action",
+    `**Action:** ${actionName}\n` +
+    `**Executor:** ${entry.executor?.tag || "Unknown"}\n` +
+    `**Target:** ${entry.target?.tag || entry.target?.id || "Unknown"}\n` +
+    `**Reason:** ${entry.reason || "No reason provided"}`
+  );
+});
+
+// LOGIN
+
+if (!process.env.DISCORD_TOKEN || !process.env.CLIENT_ID) {
+  console.error("Missing DISCORD_TOKEN or CLIENT_ID in .env");
+  process.exit(1);
+}
 
 client.login(process.env.DISCORD_TOKEN);
