@@ -1,6 +1,9 @@
 
 require("dotenv").config();
 
+const fs = require("fs");
+const path = require("path");
+
 const {
   Client,
   GatewayIntentBits,
@@ -31,8 +34,13 @@ const client = new Client({
 const PURPLE = 0x8B5CF6;
 const OWNER_NAME = "owner";
 const MEMBER_NAME = "member";
+const FOUR_HOURS = 4 * 60 * 60 * 1000;
+
+const DATA_FILE = path.join(__dirname, "nexora-data.json");
 
 const spamTracker = new Map();
+const giveawayTimers = new Map();
+const legitTimers = new Map();
 
 const ticketTypes = {
   support: {
@@ -51,6 +59,39 @@ const ticketTypes = {
     category: "ORDER NOT RECEIVED"
   }
 };
+
+// SAVED DATA
+
+let savedData = {
+  giveaways: {},
+  legitPolls: {}
+};
+
+function loadData() {
+  try {
+    if (fs.existsSync(DATA_FILE)) {
+      savedData = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
+    }
+  } catch (error) {
+    console.error("Could not load saved data:", error);
+  }
+
+  savedData.giveaways ||= {};
+  savedData.legitPolls ||= {};
+}
+
+function saveData() {
+  try {
+    fs.writeFileSync(
+      DATA_FILE,
+      JSON.stringify(savedData, null, 2)
+    );
+  } catch (error) {
+    console.error("Could not save data:", error);
+  }
+}
+
+// SLASH COMMANDS
 
 const commands = [
   new SlashCommandBuilder()
@@ -90,8 +131,51 @@ const commands = [
         .setDescription("Describe your purchase experience")
         .setRequired(true)
         .setMaxLength(1000)
+    ),
+
+  new SlashCommandBuilder()
+    .setName("giveaway")
+    .setDescription("Create a NEXORA giveaway")
+    .addStringOption(option =>
+      option.setName("prize")
+        .setDescription("What are you giving away?")
+        .setRequired(true)
+        .setMaxLength(200)
+    )
+    .addStringOption(option =>
+      option.setName("duration")
+        .setDescription("Examples: 30m, 2h, 1d")
+        .setRequired(true)
+    )
+    .addIntegerOption(option =>
+      option.setName("winners")
+        .setDescription("Number of winners")
+        .setRequired(true)
+        .setMinValue(1)
+        .setMaxValue(20)
+    ),
+
+  new SlashCommandBuilder()
+    .setName("legit")
+    .setDescription("Post the NEXORA legitimacy poll"),
+
+  new SlashCommandBuilder()
+    .setName("legit-proof")
+    .setDescription("Submit proof after voting NO")
+    .addStringOption(option =>
+      option.setName("details")
+        .setDescription("Explain your proof or provide a link")
+        .setRequired(true)
+        .setMaxLength(1000)
+    )
+    .addAttachmentOption(option =>
+      option.setName("attachment")
+        .setDescription("Optional screenshot or evidence")
+        .setRequired(false)
     )
 ].map(command => command.toJSON());
+
+// GENERAL HELPERS
 
 function getOwnerRole(guild) {
   return guild.roles.cache.find(role =>
@@ -118,6 +202,44 @@ function makeEmbed(title, description) {
     .setDescription(description)
     .setTimestamp();
 }
+
+function parseDuration(value) {
+  const match = value.trim().match(/^(\d+)(m|h|d)$/i);
+  if (!match) return null;
+
+  const amount = Number(match[1]);
+  const unit = match[2].toLowerCase();
+
+  const multiplier = {
+    m: 60 * 1000,
+    h: 60 * 60 * 1000,
+    d: 24 * 60 * 60 * 1000
+  }[unit];
+
+  const duration = amount * multiplier;
+
+  if (!Number.isFinite(duration) || duration < 60000) return null;
+  if (duration > 30 * 24 * 60 * 60 * 1000) return null;
+
+  return duration;
+}
+
+function scheduleAt(timestamp, callback) {
+  const remaining = timestamp - Date.now();
+
+  if (remaining <= 0) {
+    callback();
+    return null;
+  }
+
+  const maximumDelay = 2147483647;
+
+  return setTimeout(() => {
+    scheduleAt(timestamp, callback);
+  }, Math.min(remaining, maximumDelay));
+}
+
+// PRIVATE AND PUBLIC CHANNELS
 
 async function ensurePrivateChannel(guild, name) {
   const ownerRole = getOwnerRole(guild);
@@ -216,6 +338,8 @@ async function getOrCreateCategory(guild, name) {
 
   return category;
 }
+
+// TICKET SYSTEM
 
 function ticketButtons() {
   return [
@@ -370,7 +494,7 @@ async function createTicket(interaction, type) {
     components: ticketButtons()
   });
 
-  await interaction.reply({
+  return interaction.reply({
     content: `✅ Your ticket has been created: ${channel}`,
     ephemeral: true
   });
@@ -597,6 +721,13 @@ async function handleTicketButton(interaction) {
       names.includes(ch.name.toUpperCase())
     );
 
+    if (!categories.size) {
+      return interaction.reply({
+        content: "❌ No ticket categories were found.",
+        ephemeral: true
+      });
+    }
+
     const menu = new StringSelectMenuBuilder()
       .setCustomId("ticket_move_select")
       .setPlaceholder("Choose a ticket category")
@@ -621,14 +752,343 @@ async function handleTicketButton(interaction) {
   }
 }
 
+// GIVEAWAY SYSTEM
+
+function getGiveawayEmbed(giveaway) {
+  const ended = giveaway.ended;
+
+  const embed = makeEmbed(
+    ended ? "🎉 GIVEAWAY ENDED" : "🎉 NEXORA GIVEAWAY",
+    `**Prize:** ${giveaway.prize}\n\n` +
+    `**Winners:** ${giveaway.winners}\n` +
+    `**Entries:** ${giveaway.entrants.length}\n` +
+    (ended
+      ? "**Status:** Giveaway ended."
+      : `**Ends:** <t:${Math.floor(giveaway.endAt / 1000)}:R>\n\n` +
+        "Click the button below to enter!")
+  );
+
+  embed.setFooter({ text: "NEXORA • Good luck!" });
+
+  return embed;
+}
+
+function giveawayButtons(giveaway) {
+  return [
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`giveaway_enter:${giveaway.messageId}`)
+        .setLabel("Enter Giveaway")
+        .setEmoji("🎉")
+        .setStyle(ButtonStyle.Primary)
+        .setDisabled(giveaway.ended)
+    )
+  ];
+}
+
+async function updateGiveawayMessage(giveaway) {
+  try {
+    const guild = await client.guilds.fetch(giveaway.guildId);
+    const channel = await guild.channels.fetch(giveaway.channelId);
+    if (!channel || !channel.isTextBased()) return;
+
+    const message = await channel.messages.fetch(giveaway.messageId);
+
+    await message.edit({
+      embeds: [getGiveawayEmbed(giveaway)],
+      components: giveawayButtons(giveaway)
+    });
+  } catch (error) {
+    console.error("Giveaway message update error:", error.message);
+  }
+}
+
+async function finishGiveaway(giveaway) {
+  if (!giveaway || giveaway.ended) return;
+
+  giveaway.ended = true;
+
+  const entrants = [...giveaway.entrants];
+  const winners = [];
+
+  while (entrants.length && winners.length < giveaway.winners) {
+    const index = Math.floor(Math.random() * entrants.length);
+    winners.push(entrants.splice(index, 1)[0]);
+  }
+
+  giveaway.winnerIds = winners;
+  saveData();
+
+  await updateGiveawayMessage(giveaway);
+
+  try {
+    const guild = await client.guilds.fetch(giveaway.guildId);
+    const channel = await guild.channels.fetch(giveaway.channelId);
+
+    if (!channel || !channel.isTextBased()) return;
+
+    const winnerText = winners.length
+      ? winners.map(id => `<@${id}>`).join(", ")
+      : "Nobody entered the giveaway.";
+
+    await channel.send({
+      content:
+        `🎉 **GIVEAWAY RESULTS** 🎉\n` +
+        `**Prize:** ${giveaway.prize}\n` +
+        `**Winner(s):** ${winnerText}`,
+      allowedMentions: { users: winners }
+    });
+  } catch (error) {
+    console.error("Giveaway results error:", error);
+  }
+}
+
+function scheduleGiveaway(giveaway) {
+  const oldTimer = giveawayTimers.get(giveaway.messageId);
+  if (oldTimer) clearTimeout(oldTimer);
+
+  const timer = scheduleAt(giveaway.endAt, () => {
+    finishGiveaway(giveaway).catch(console.error);
+  });
+
+  if (timer) giveawayTimers.set(giveaway.messageId, timer);
+}
+
+// LEGIT POLL SYSTEM
+
+function getLegitEmbed(poll) {
+  const yes = Object.values(poll.votes).filter(vote => vote === "yes").length;
+  const no = Object.values(poll.votes).filter(vote => vote === "no").length;
+
+  const embed = makeEmbed(
+    "NEXORA",
+    "**Is NEXORA legit?**\nLet us know what you think.\n\n" +
+    `✓ **YES:** ${yes}\n` +
+    `✕ **NO:** ${no}\n\n` +
+    "⚠️ **NO WITHOUT PROOF = BAN**\n" +
+    "If you vote NO, you have 4 hours to submit proof using `/legit-proof`."
+  );
+
+  embed.setFooter({ text: "NEXORA • Community Poll" });
+
+  return embed;
+}
+
+function legitButtons(poll) {
+  const yes = Object.values(poll.votes).filter(vote => vote === "yes").length;
+  const no = Object.values(poll.votes).filter(vote => vote === "no").length;
+
+  return [
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`legit_yes:${poll.messageId}`)
+        .setLabel(`YES · ${yes}`)
+        .setEmoji("✓")
+        .setStyle(ButtonStyle.Success),
+
+      new ButtonBuilder()
+        .setCustomId(`legit_no:${poll.messageId}`)
+        .setLabel(`NO · ${no}`)
+        .setEmoji("✕")
+        .setStyle(ButtonStyle.Danger)
+    )
+  ];
+}
+
+async function updateLegitPoll(poll) {
+  try {
+    const guild = await client.guilds.fetch(poll.guildId);
+    const channel = await guild.channels.fetch(poll.channelId);
+    if (!channel || !channel.isTextBased()) return;
+
+    const message = await channel.messages.fetch(poll.messageId);
+
+    await message.edit({
+      embeds: [getLegitEmbed(poll)],
+      components: legitButtons(poll)
+    });
+  } catch (error) {
+    console.error("Legit poll update error:", error.message);
+  }
+}
+
+async function banForNoProof(guildId, userId, messageId) {
+  const polls = savedData.legitPolls[guildId];
+  const poll = polls?.[messageId];
+  const pending = poll?.pending?.[userId];
+
+  if (!pending || pending.submitted || pending.banned) return;
+
+  if (Date.now() < pending.deadline) return;
+
+  try {
+    const guild = await client.guilds.fetch(guildId);
+
+    pending.banned = true;
+    saveData();
+
+    await guild.members.ban(userId, {
+      reason: "NEXORA legitimacy poll: No proof submitted within 4 hours after voting NO."
+    });
+
+    await sendLog(
+      guild,
+      "🔨 Automatic Ban",
+      `**User:** <@${userId}> (${userId})\n` +
+      "**Reason:** Voted NO on the NEXORA poll and did not submit proof within 4 hours."
+    );
+
+    console.log(`Banned ${userId} for not submitting proof.`);
+  } catch (error) {
+    console.error("Automatic ban failed:", error);
+
+    try {
+      const guild = await client.guilds.fetch(guildId);
+
+      await sendLog(
+        guild,
+        "❌ Automatic Ban Failed",
+        `Couldn't ban <@${userId}> after their proof deadline.\n` +
+        `**Error:** ${error.message}\n` +
+        "Check the bot's Ban Members permission and role position."
+      );
+    } catch {}
+  }
+}
+
+function scheduleLegitBan(guildId, messageId, userId, deadline) {
+  const key = `${guildId}:${messageId}:${userId}`;
+
+  const oldTimer = legitTimers.get(key);
+  if (oldTimer) clearTimeout(oldTimer);
+
+  const timer = scheduleAt(deadline, () => {
+    banForNoProof(guildId, userId, messageId).catch(console.error);
+  });
+
+  if (timer) legitTimers.set(key, timer);
+}
+
+async function submitLegitProof(interaction) {
+  const guildId = interaction.guild.id;
+  const userId = interaction.user.id;
+
+  const polls = savedData.legitPolls[guildId] || {};
+
+  let matchingPoll = null;
+
+  for (const poll of Object.values(polls)) {
+    const pending = poll.pending?.[userId];
+
+    if (
+      pending &&
+      !pending.submitted &&
+      !pending.banned
+    ) {
+      matchingPoll = poll;
+      break;
+    }
+  }
+
+  if (!matchingPoll) {
+    return interaction.reply({
+      content: "❌ You don't have a pending NO vote that needs proof.",
+      ephemeral: true
+    });
+  }
+
+  const pending = matchingPoll.pending[userId];
+
+  if (Date.now() >= pending.deadline) {
+    await banForNoProof(
+      guildId,
+      userId,
+      matchingPoll.messageId
+    );
+
+    return interaction.reply({
+      content: "❌ Your 4-hour deadline has passed. Your proof was not accepted.",
+      ephemeral: true
+    });
+  }
+
+  const details = interaction.options.getString("details", true);
+  const attachment = interaction.options.getAttachment("attachment");
+
+  const proofChannel = await ensurePrivateChannel(
+    interaction.guild,
+    "legit-proofs"
+  );
+
+  if (!proofChannel) {
+    return interaction.reply({
+      content: "❌ I couldn't access the private proof channel. Please contact the Owner before your deadline.",
+      ephemeral: true
+    });
+  }
+
+  const proofEmbed = makeEmbed(
+    "📩 NEXORA PROOF SUBMITTED",
+    `**User:** ${interaction.user.tag}\n` +
+    `**User ID:** ${userId}\n` +
+    `**Poll:** ${matchingPoll.messageId}\n\n` +
+    `**Details:**\n${details}\n\n` +
+    (attachment
+      ? `**Attachment:** [${attachment.name}](${attachment.url})`
+      : "No attachment included.")
+  );
+
+  try {
+    await proofChannel.send({
+      embeds: [proofEmbed],
+      files: attachment
+        ? [{ attachment: attachment.url, name: attachment.name }]
+        : [],
+      allowedMentions: { parse: [] }
+    });
+  } catch (error) {
+    console.error("Proof delivery error:", error);
+
+    return interaction.reply({
+      content: "❌ I couldn't deliver your proof. Please try again or contact the Owner before your deadline.",
+      ephemeral: true
+    });
+  }
+
+  pending.submitted = true;
+  pending.submittedAt = Date.now();
+  saveData();
+
+  const key = `${guildId}:${matchingPoll.messageId}:${userId}`;
+  const timer = legitTimers.get(key);
+
+  if (timer) clearTimeout(timer);
+  legitTimers.delete(key);
+
+  await sendLog(
+    interaction.guild,
+    "📩 Proof Received",
+    `**User:** ${interaction.user.tag}\n` +
+    `**User ID:** ${userId}\n` +
+    "Their proof was delivered to #legit-proofs for Owner review."
+  );
+
+  return interaction.reply({
+    content: "✅ Your proof has been submitted privately to the Owner. Your automatic ban has been canceled.",
+    ephemeral: true
+  });
+}
+
 // SERVER RESOURCE SETUP
 
 async function setupGuild(guild) {
   try {
     await guild.channels.fetch();
+    await guild.roles.fetch();
 
     await ensurePrivateChannel(guild, "ticket-transcripts");
     await ensurePrivateChannel(guild, "server-logs");
+    await ensurePrivateChannel(guild, "legit-proofs");
     await ensurePublicVouches(guild);
 
     console.log(`NEXORA resources checked in ${guild.name}`);
@@ -637,10 +1097,42 @@ async function setupGuild(guild) {
   }
 }
 
+// RESTORE SAVED TIMERS
+
+function restoreSavedTimers() {
+  for (const guildPolls of Object.values(savedData.legitPolls)) {
+    for (const poll of Object.values(guildPolls)) {
+      for (const [userId, pending] of Object.entries(poll.pending || {})) {
+        if (!pending.submitted && !pending.banned) {
+          scheduleLegitBan(
+            poll.guildId,
+            poll.messageId,
+            userId,
+            pending.deadline
+          );
+        }
+      }
+
+      updateLegitPoll(poll).catch(console.error);
+    }
+  }
+
+  for (const giveaways of Object.values(savedData.giveaways)) {
+    for (const giveaway of Object.values(giveaways)) {
+      if (!giveaway.ended) {
+        scheduleGiveaway(giveaway);
+        updateGiveawayMessage(giveaway).catch(console.error);
+      }
+    }
+  }
+}
+
 // READY
 
 client.once("ready", async () => {
   console.log(`NEXORA BOT online as ${client.user.tag}`);
+
+  loadData();
 
   const rest = new REST({ version: "10" })
     .setToken(process.env.DISCORD_TOKEN);
@@ -659,6 +1151,8 @@ client.once("ready", async () => {
   for (const guild of client.guilds.cache.values()) {
     await setupGuild(guild);
   }
+
+  restoreSavedTimers();
 });
 
 // SLASH COMMANDS AND BUTTONS
@@ -708,7 +1202,6 @@ client.on("interactionCreate", async interaction => {
         const review = interaction.options.getString("review", true);
 
         const channel = await ensurePublicVouches(interaction.guild);
-
         const stars = "⭐".repeat(rating);
 
         const embed = makeEmbed(
@@ -730,7 +1223,130 @@ client.on("interactionCreate", async interaction => {
           ephemeral: true
         });
       }
+
+      // GIVEAWAY COMMAND
+
+      if (interaction.commandName === "giveaway") {
+        if (!isOwner(interaction.member)) {
+          return interaction.reply({
+            content: "❌ Only the Owner role can create giveaways.",
+            ephemeral: true
+          });
+        }
+
+        const prize = interaction.options.getString("prize", true);
+        const durationText = interaction.options.getString("duration", true);
+        const winners = interaction.options.getInteger("winners", true);
+
+        const duration = parseDuration(durationText);
+
+        if (!duration) {
+          return interaction.reply({
+            content: "❌ Invalid duration. Use something like `30m`, `2h`, or `1d`. Maximum duration is 30 days.",
+            ephemeral: true
+          });
+        }
+
+        await interaction.deferReply();
+
+        const giveaway = {
+          guildId: interaction.guild.id,
+          channelId: interaction.channel.id,
+          messageId: null,
+          prize,
+          winners,
+          endAt: Date.now() + duration,
+          entrants: [],
+          ended: false,
+          winnerIds: []
+        };
+
+        const message = await interaction.channel.send({
+          embeds: [getGiveawayEmbed(giveaway)],
+          components: [
+            new ActionRowBuilder().addComponents(
+              new ButtonBuilder()
+                .setCustomId("giveaway_setup_placeholder")
+                .setLabel("Enter Giveaway")
+                .setEmoji("🎉")
+                .setStyle(ButtonStyle.Primary)
+            )
+          ]
+        });
+
+        giveaway.messageId = message.id;
+
+        savedData.giveaways[interaction.guild.id] ||= {};
+        savedData.giveaways[interaction.guild.id][message.id] = giveaway;
+
+        saveData();
+
+        await updateGiveawayMessage(giveaway);
+        scheduleGiveaway(giveaway);
+
+        return interaction.editReply({
+          content: "✅ Your NEXORA giveaway has been created!"
+        });
+      }
+
+      // LEGIT COMMAND
+
+      if (interaction.commandName === "legit") {
+        if (!isOwner(interaction.member)) {
+          return interaction.reply({
+            content: "❌ Only the Owner role can post the NEXORA legitimacy poll.",
+            ephemeral: true
+          });
+        }
+
+        await interaction.deferReply();
+
+        const poll = {
+          guildId: interaction.guild.id,
+          channelId: interaction.channel.id,
+          messageId: null,
+          votes: {},
+          pending: {}
+        };
+
+        const message = await interaction.channel.send({
+          embeds: [getLegitEmbed(poll)],
+          components: [
+            new ActionRowBuilder().addComponents(
+              new ButtonBuilder()
+                .setCustomId("legit_setup_placeholder")
+                .setLabel("YES")
+                .setStyle(ButtonStyle.Success),
+              new ButtonBuilder()
+                .setCustomId("legit_setup_placeholder_2")
+                .setLabel("NO")
+                .setStyle(ButtonStyle.Danger)
+            )
+          ]
+        });
+
+        poll.messageId = message.id;
+
+        savedData.legitPolls[interaction.guild.id] ||= {};
+        savedData.legitPolls[interaction.guild.id][message.id] = poll;
+
+        saveData();
+
+        await updateLegitPoll(poll);
+
+        return interaction.editReply({
+          content: "✅ Your NEXORA legitimacy poll has been posted!"
+        });
+      }
+
+      // LEGIT PROOF COMMAND
+
+      if (interaction.commandName === "legit-proof") {
+        return submitLegitProof(interaction);
+      }
     }
+
+    // BUTTONS
 
     if (interaction.isButton()) {
       if (interaction.customId === "open_support") {
@@ -748,7 +1364,106 @@ client.on("interactionCreate", async interaction => {
       if (interaction.customId.startsWith("ticket_")) {
         return handleTicketButton(interaction);
       }
+
+      // GIVEAWAY ENTRY
+
+      if (interaction.customId.startsWith("giveaway_enter:")) {
+        const messageId = interaction.customId.split(":")[1];
+
+        const giveaway =
+          savedData.giveaways[interaction.guild.id]?.[messageId];
+
+        if (!giveaway || giveaway.ended) {
+          return interaction.reply({
+            content: "❌ This giveaway has ended or is unavailable.",
+            ephemeral: true
+          });
+        }
+
+        if (Date.now() >= giveaway.endAt) {
+          await finishGiveaway(giveaway);
+
+          return interaction.reply({
+            content: "❌ This giveaway has ended.",
+            ephemeral: true
+          });
+        }
+
+        if (giveaway.entrants.includes(interaction.user.id)) {
+          return interaction.reply({
+            content: "❌ You're already entered in this giveaway!",
+            ephemeral: true
+          });
+        }
+
+        giveaway.entrants.push(interaction.user.id);
+        saveData();
+
+        await updateGiveawayMessage(giveaway);
+
+        return interaction.reply({
+          content: "🎉 You're entered in the NEXORA giveaway. Good luck!",
+          ephemeral: true
+        });
+      }
+
+      // LEGIT YES / NO VOTES
+
+      if (
+        interaction.customId.startsWith("legit_yes:") ||
+        interaction.customId.startsWith("legit_no:")
+      ) {
+        const [voteType, messageId] = interaction.customId.split(":");
+
+        const poll =
+          savedData.legitPolls[interaction.guild.id]?.[messageId];
+
+        if (!poll) {
+          return interaction.reply({
+            content: "❌ This poll is unavailable.",
+            ephemeral: true
+          });
+        }
+
+        if (poll.votes[interaction.user.id]) {
+          return interaction.reply({
+            content: "❌ You've already voted in this poll. Each person gets one vote.",
+            ephemeral: true
+          });
+        }
+
+        const vote = voteType === "legit_yes" ? "yes" : "no";
+
+        poll.votes[interaction.user.id] = vote;
+
+        if (vote === "no") {
+          poll.pending[interaction.user.id] = {
+            deadline: Date.now() + FOUR_HOURS,
+            submitted: false,
+            banned: false
+          };
+
+          scheduleLegitBan(
+            interaction.guild.id,
+            messageId,
+            interaction.user.id,
+            poll.pending[interaction.user.id].deadline
+          );
+        }
+
+        saveData();
+        await updateLegitPoll(poll);
+
+        return interaction.reply({
+          content: vote === "yes"
+            ? "✅ Your YES vote has been counted. Thank you!"
+            : "⚠️ Your NO vote has been counted. You have **4 hours** to submit proof using `/legit-proof`. If you don't submit proof in time, you will be automatically banned.",
+          ephemeral: true
+        });
+      }
     }
+
+    // TICKET CATEGORY SELECT MENU
 
     if (
       interaction.isStringSelectMenu() &&
@@ -786,6 +1501,7 @@ client.on("interactionCreate", async interaction => {
         components: []
       });
     }
+
   } catch (error) {
     console.error("Interaction error:", error);
 
@@ -899,7 +1615,7 @@ client.on("messageDelete", async message => {
   }
 });
 
-// MEMBER JOIN AND LEAVE LOGS + AUTOMATIC MEMBER ROLE
+// MEMBER JOIN / LEAVE + AUTOMATIC MEMBER ROLE
 
 client.on("guildMemberAdd", async member => {
   try {
