@@ -924,12 +924,12 @@ async function banForNoProof(guildId, userId, messageId) {
   try {
     const guild = await client.guilds.fetch(guildId);
 
-    pending.banned = true;
-    saveData();
-
     await guild.members.ban(userId, {
       reason: "NEXORA legitimacy poll: No proof submitted within 4 hours after voting NO."
     });
+
+    pending.banned = true;
+    saveData();
 
     await sendLog(
       guild,
@@ -1041,9 +1041,6 @@ async function submitLegitProof(interaction) {
   try {
     await proofChannel.send({
       embeds: [proofEmbed],
-      files: attachment
-        ? [{ attachment: attachment.url, name: attachment.name }]
-        : [],
       allowedMentions: { parse: [] }
     });
   } catch (error) {
@@ -1407,7 +1404,7 @@ client.on("interactionCreate", async interaction => {
         });
       }
 
-      // LEGIT YES / NO VOTES
+      // LEGIT YES / NO VOTES - FIXED TIMEOUT
 
       if (
         interaction.customId.startsWith("legit_yes:") ||
@@ -1432,34 +1429,47 @@ client.on("interactionCreate", async interaction => {
           });
         }
 
-        const vote = voteType === "legit_yes" ? "yes" : "no";
+        // Acknowledge the button click immediately.
+        await interaction.deferReply({ ephemeral: true });
 
-        poll.votes[interaction.user.id] = vote;
+        try {
+          const vote = voteType === "legit_yes" ? "yes" : "no";
 
-        if (vote === "no") {
-          poll.pending[interaction.user.id] = {
-            deadline: Date.now() + FOUR_HOURS,
-            submitted: false,
-            banned: false
-          };
+          poll.votes[interaction.user.id] = vote;
 
-          scheduleLegitBan(
-            interaction.guild.id,
-            messageId,
-            interaction.user.id,
-            poll.pending[interaction.user.id].deadline
-          );
+          if (vote === "no") {
+            poll.pending[interaction.user.id] = {
+              deadline: Date.now() + FOUR_HOURS,
+              submitted: false,
+              banned: false
+            };
+
+            scheduleLegitBan(
+              interaction.guild.id,
+              messageId,
+              interaction.user.id,
+              poll.pending[interaction.user.id].deadline
+            );
+          }
+
+          saveData();
+
+          // Update the public poll after acknowledging the interaction.
+          await updateLegitPoll(poll);
+
+          return interaction.editReply({
+            content: vote === "yes"
+              ? "✅ Your YES vote has been counted. Thank you!"
+              : "⚠️ Your NO vote has been counted. You have **4 hours** to submit proof using `/legit-proof`. If you don't submit proof in time, you will be automatically banned."
+          });
+
+        } catch (error) {
+          console.error("Legit voting error:", error);
+
+          return interaction.editReply({
+            content: "❌ Something went wrong while counting your vote. Please contact the Owner."
+          });
         }
-
-        saveData();
-        await updateLegitPoll(poll);
-
-        return interaction.reply({
-          content: vote === "yes"
-            ? "✅ Your YES vote has been counted. Thank you!"
-            : "⚠️ Your NO vote has been counted. You have **4 hours** to submit proof using `/legit-proof`. If you don't submit proof in time, you will be automatically banned.",
-          ephemeral: true
-        });
       }
     }
 
