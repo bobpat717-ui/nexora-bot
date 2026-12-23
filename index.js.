@@ -30,6 +30,7 @@ const client = new Client({
 
 const PURPLE = 0x8B5CF6;
 const OWNER_NAME = "owner";
+const MEMBER_NAME = "member";
 
 const spamTracker = new Map();
 
@@ -95,6 +96,12 @@ const commands = [
 function getOwnerRole(guild) {
   return guild.roles.cache.find(role =>
     role.name.toLowerCase().includes(OWNER_NAME)
+  );
+}
+
+function getMemberRole(guild) {
+  return guild.roles.cache.find(role =>
+    role.name.toLowerCase().includes(MEMBER_NAME)
   );
 }
 
@@ -892,14 +899,50 @@ client.on("messageDelete", async message => {
   }
 });
 
-// MEMBER JOIN AND LEAVE LOGS
+// MEMBER JOIN AND LEAVE LOGS + AUTOMATIC MEMBER ROLE
 
 client.on("guildMemberAdd", async member => {
-  await sendLog(
-    member.guild,
-    "📥 Member Joined",
-    `**User:** ${member.user.tag}\n**ID:** ${member.id}`
-  );
+  try {
+    await member.guild.roles.fetch();
+
+    const memberRole = getMemberRole(member.guild);
+
+    if (!memberRole) {
+      console.error("NEXORA Member role not found.");
+
+      await sendLog(
+        member.guild,
+        "⚠️ Automatic Role Failed",
+        `Couldn't find the Member role for **${member.user.tag}**.`
+      );
+
+      return;
+    }
+
+    await member.roles.add(
+      memberRole,
+      "NEXORA automatic Member role"
+    );
+
+    console.log(`Assigned Member role to ${member.user.tag}`);
+
+    await sendLog(
+      member.guild,
+      "📥 Member Joined",
+      `**User:** ${member.user.tag}\n` +
+      `**ID:** ${member.id}\n` +
+      `**Role Assigned:** ${memberRole.name}`
+    );
+
+  } catch (error) {
+    console.error("Automatic Member role error:", error);
+
+    await sendLog(
+      member.guild,
+      "❌ Automatic Role Error",
+      `Couldn't assign Member to **${member.user.tag}**.\n${error.message}`
+    );
+  }
 });
 
 client.on("guildMemberRemove", async member => {
