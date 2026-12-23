@@ -82,10 +82,7 @@ function loadData() {
 
 function saveData() {
   try {
-    fs.writeFileSync(
-      DATA_FILE,
-      JSON.stringify(savedData, null, 2)
-    );
+    fs.writeFileSync(DATA_FILE, JSON.stringify(savedData, null, 2));
   } catch (error) {
     console.error("Could not save data:", error);
   }
@@ -874,6 +871,8 @@ function getLegitEmbed(poll) {
   return embed;
 }
 
+// UPDATED BUTTONS: USE VALID EMOJIS
+
 function legitButtons(poll) {
   const yes = Object.values(poll.votes).filter(vote => vote === "yes").length;
   const no = Object.values(poll.votes).filter(vote => vote === "no").length;
@@ -883,22 +882,25 @@ function legitButtons(poll) {
       new ButtonBuilder()
         .setCustomId(`legit_yes:${poll.messageId}`)
         .setLabel(`YES · ${yes}`)
-        .setEmoji("✓")
+        .setEmoji("✅")
         .setStyle(ButtonStyle.Success),
 
       new ButtonBuilder()
         .setCustomId(`legit_no:${poll.messageId}`)
         .setLabel(`NO · ${no}`)
-        .setEmoji("✕")
+        .setEmoji("❌")
         .setStyle(ButtonStyle.Danger)
     )
   ];
 }
 
+// UPDATED POLL MESSAGE HANDLER
+
 async function updateLegitPoll(poll) {
   try {
     const guild = await client.guilds.fetch(poll.guildId);
     const channel = await guild.channels.fetch(poll.channelId);
+
     if (!channel || !channel.isTextBased()) return;
 
     const message = await channel.messages.fetch(poll.messageId);
@@ -907,8 +909,14 @@ async function updateLegitPoll(poll) {
       embeds: [getLegitEmbed(poll)],
       components: legitButtons(poll)
     });
+
   } catch (error) {
-    console.error("Legit poll update error:", error.message);
+    if (error.code === 10008 || error.code === 10003) {
+      console.log(`Skipping old or deleted legit poll: ${poll.messageId}`);
+      return;
+    }
+
+    console.error("Legit poll update error:", error);
   }
 }
 
@@ -918,7 +926,6 @@ async function banForNoProof(guildId, userId, messageId) {
   const pending = poll?.pending?.[userId];
 
   if (!pending || pending.submitted || pending.banned) return;
-
   if (Date.now() < pending.deadline) return;
 
   try {
@@ -980,11 +987,7 @@ async function submitLegitProof(interaction) {
   for (const poll of Object.values(polls)) {
     const pending = poll.pending?.[userId];
 
-    if (
-      pending &&
-      !pending.submitted &&
-      !pending.banned
-    ) {
+    if (pending && !pending.submitted && !pending.banned) {
       matchingPoll = poll;
       break;
     }
@@ -1000,11 +1003,7 @@ async function submitLegitProof(interaction) {
   const pending = matchingPoll.pending[userId];
 
   if (Date.now() >= pending.deadline) {
-    await banForNoProof(
-      guildId,
-      userId,
-      matchingPoll.messageId
-    );
+    await banForNoProof(guildId, userId, matchingPoll.messageId);
 
     return interaction.reply({
       content: "❌ Your 4-hour deadline has passed. Your proof was not accepted.",
@@ -1181,9 +1180,7 @@ client.on("interactionCreate", async interaction => {
       if (interaction.commandName === "ticket-setup") {
         if (
           !isOwner(interaction.member) &&
-          !interaction.memberPermissions.has(
-            PermissionFlagsBits.ManageChannels
-          )
+          !interaction.memberPermissions.has(PermissionFlagsBits.ManageChannels)
         ) {
           return interaction.reply({
             content: "❌ You need the Owner role or Manage Channels permission.",
@@ -1314,6 +1311,7 @@ client.on("interactionCreate", async interaction => {
                 .setCustomId("legit_setup_placeholder")
                 .setLabel("YES")
                 .setStyle(ButtonStyle.Success),
+
               new ButtonBuilder()
                 .setCustomId("legit_setup_placeholder_2")
                 .setLabel("NO")
@@ -1404,35 +1402,33 @@ client.on("interactionCreate", async interaction => {
         });
       }
 
-      // LEGIT YES / NO VOTES - FIXED TIMEOUT
+      // LEGIT YES / NO VOTES
 
       if (
         interaction.customId.startsWith("legit_yes:") ||
         interaction.customId.startsWith("legit_no:")
       ) {
-        const [voteType, messageId] = interaction.customId.split(":");
-
-        const poll =
-          savedData.legitPolls[interaction.guild.id]?.[messageId];
-
-        if (!poll) {
-          return interaction.reply({
-            content: "❌ This poll is unavailable.",
-            ephemeral: true
-          });
-        }
-
-        if (poll.votes[interaction.user.id]) {
-          return interaction.reply({
-            content: "❌ You've already voted in this poll. Each person gets one vote.",
-            ephemeral: true
-          });
-        }
-
-        // Acknowledge the button click immediately.
+        // Acknowledge immediately so Discord doesn't time out.
         await interaction.deferReply({ ephemeral: true });
 
         try {
+          const [voteType, messageId] = interaction.customId.split(":");
+
+          const poll =
+            savedData.legitPolls[interaction.guild.id]?.[messageId];
+
+          if (!poll) {
+            return interaction.editReply({
+              content: "❌ This poll is unavailable. Please use the newest NEXORA poll."
+            });
+          }
+
+          if (poll.votes[interaction.user.id]) {
+            return interaction.editReply({
+              content: "❌ You've already voted in this poll. Each person gets one vote."
+            });
+          }
+
           const vote = voteType === "legit_yes" ? "yes" : "no";
 
           poll.votes[interaction.user.id] = vote;
@@ -1454,7 +1450,6 @@ client.on("interactionCreate", async interaction => {
 
           saveData();
 
-          // Update the public poll after acknowledging the interaction.
           await updateLegitPoll(poll);
 
           return interaction.editReply({
@@ -1468,7 +1463,7 @@ client.on("interactionCreate", async interaction => {
 
           return interaction.editReply({
             content: "❌ Something went wrong while counting your vote. Please contact the Owner."
-          });
+          }).catch(() => {});
         }
       }
     }
