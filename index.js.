@@ -1735,17 +1735,25 @@ client.on("interactionCreate", async interaction => {
       });
     }
   } catch (error) {
-    console.error("Interaction error:", error);
+    console.error("INTERACTION ERROR:", error);
 
-    if (
-      interaction.isRepliable() &&
-      !interaction.replied &&
-      !interaction.deferred
-    ) {
-      await interaction.reply({
-        content: "❌ Something went wrong. Check the hosting console.",
-        ephemeral: true
-      }).catch(() => {});
+    const errorMessage =
+      `❌ Error: ${String(error.message || error).slice(0, 1500)}`;
+
+    if (interaction.isRepliable()) {
+      if (interaction.deferred) {
+        await interaction.editReply(errorMessage).catch(console.error);
+      } else if (interaction.replied) {
+        await interaction.followUp({
+          content: errorMessage,
+          ephemeral: true
+        }).catch(console.error);
+      } else {
+        await interaction.reply({
+          content: errorMessage,
+          ephemeral: true
+        }).catch(console.error);
+      }
     }
   }
 });
